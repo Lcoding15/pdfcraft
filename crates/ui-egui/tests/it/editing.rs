@@ -862,6 +862,43 @@ fn the_last_session_reopens_its_files_pages_and_active_tab() {
     assert_eq!(app.views[1].current(), 3, "at the page it showed");
 }
 
+/// #9631: a tab group comes back with the session, with its name, colour, collapsed state and files; a tab that was
+/// not grouped stays ungrouped.
+#[test]
+fn the_last_session_reopens_its_tab_groups() {
+    use pdfcraft_ui_egui::tab_group::TabGroupColor;
+    let dir = TempPdfs::new("groups");
+    let files = [dir.file("a.pdf", 1), dir.file("b.pdf", 1), dir.file("c.pdf", 1)];
+    let opened = files.clone();
+    let mut h = session_harness(move |app| {
+        opened.iter().for_each(|f| {
+            app.open_path(f);
+        })
+    });
+    support::wait_until(&mut h, "opened files", |app| app.views.len() == 3);
+    let app = h.state_mut();
+    let group = app.create_tab_group("Biology".into(), TabGroupColor::Red);
+    app.add_tab_to_group(0, group);
+    app.add_tab_to_group(1, group);
+    app.toggle_group_collapsed(group);
+    h.run_steps(4);
+    let settings = h.state().settings_snapshot();
+    let mut h = session_harness(move |app| {
+        app.apply_settings(&settings);
+        app.reopen_last_files(&[]);
+    });
+    support::wait_until(&mut h, "reopened files in their group", |app| {
+        app.views.len() == 3 && app.views.iter().filter(|v| v.group.is_some()).count() == 2
+    });
+    let app = h.state();
+    assert_eq!(open_paths(app), files, "the same files, in the same order");
+    let groups: Vec<_> = app.views.iter().map(|v| v.group).collect();
+    assert!(groups[0].is_some() && groups[0] == groups[1], "a.pdf and b.pdf share one group: {groups:?}");
+    assert_eq!(groups[2], None, "c.pdf stays ungrouped");
+    let g = app.group(groups[0].unwrap()).expect("the group");
+    assert_eq!((g.title.as_str(), g.color, g.collapsed), ("Biology", TabGroupColor::Red, true));
+}
+
 #[test]
 fn quitting_with_unsaved_changes_still_remembers_every_file() {
     let dir = TempPdfs::new("quit");

@@ -1055,10 +1055,17 @@ impl PdfCraftApp {
         OpenOutcome::Pending
     }
 
-    /// Reopen `path` from the last session: shown at `place` once open, and brought to the front only when `front`.
+    /// Reopen `path` from the last session: shown at `place` once open, in `group` (its tab group, made again) if it
+    /// had one, and brought to the front only when `front`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reopen_path(&mut self, path: &str, place: pdfcraft_render::RemoteDestination, front: bool) {
-        if !matches!(self.open_file_request(path, Some(place), None, None, None), OpenOutcome::Pending) {
+    pub(crate) fn reopen_path(
+        &mut self,
+        path: &str,
+        place: pdfcraft_render::RemoteDestination,
+        front: bool,
+        group: Option<(crate::tab_group::TabGroupId, crate::panes::Place)>,
+    ) {
+        if !matches!(self.open_file_request(path, Some(place), None, None, group), OpenOutcome::Pending) {
             return;
         }
         if let Some(pending) = self.pending_opens.iter_mut().find(|p| p.path.as_deref().is_some_and(|p| same_file(p, path))) {
