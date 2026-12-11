@@ -350,10 +350,11 @@ fn choose_rewrite_path(
         ));
     }
     // Turned text is rewritten in its own text space by the single-style path. Styled layout uses
-    // page x-coordinates and cannot safely apply those operations to rotated runs.
+    // page x-coordinates and cannot safely apply those operations to rotated runs. A document font
+    // for the whole paragraph is that path's source font ([`turned_resource`], #9664).
     let upright = members.iter().all(|line| line.upright());
-    if !upright && (!style.ranges.is_empty() || style.resource.is_some()) {
-        return Err(EditError::Invalid("formatting part of turned text, or choosing a document font for it, isn't supported yet".into()));
+    if !upright && !style.ranges.is_empty() {
+        return Err(EditError::Invalid("formatting part of turned text isn't supported yet".into()));
     }
     let visual_indic = members.iter().any(|line| line.visual_order);
     let has_special_text = text.is_some_and(|draft| {
@@ -1025,6 +1026,24 @@ fn paragraph_style(o: &Origin, style: &BlockStyle, phrase: Option<f64>) -> Resul
     Ok((font_name, ParaStyle { state, size, old_size, k }))
 }
 
+/// Checks that `resource`, a document font chosen for a turned paragraph, can draw all of `flat`:
+/// the page lists it and it encodes every character. Turned text is written in one font, so a face
+/// the page doesn't hold yet or one that needs a fallback for some characters is refused.
+fn turned_resource(doc: &Document, fonts_res: &Dict, resource: &str, flat: &str) -> Result<(), EditError> {
+    let font = fonts_res.get(resource.as_bytes()).and_then(|f| doc.resolve(f).as_dict().cloned()).ok_or_else(|| {
+        EditError::Invalid(format!("the font resource {resource} is not on this page; for turned text, choose a font the page lists"))
+    })?;
+    let metrics = Metrics::from_dict(doc, &font);
+    if source_encodes(&metrics, flat) {
+        return Ok(());
+    }
+    let missing = flat.chars().find(|ch| !source_encodes(&metrics, ch.encode_utf8(&mut [0; 4])));
+    Err(EditError::Invalid(format!(
+        "the selected font resource {resource} cannot show U+{:04X}; turned text is drawn in one font, so choose one that covers all of it",
+        missing.map_or(0, u32::from)
+    )))
+}
+
 /// The font the paragraph's existing runs use, for reusing its glyphs.
 struct SourceFont {
     metrics: Option<Metrics>,
@@ -1106,6 +1125,17 @@ pub(crate) fn rewrite_block_from(
     let last = members.last().copied().unwrap_or(first);
     let emit = &last.origin;
     let (font_name, ParaStyle { state: o_state, size, old_size, k }) = paragraph_style(o, style, b.phrase_size())?;
+    // A document font chosen for turned text draws all of it in place of the paragraph's own font,
+    // and the family and weight of that font are its own.
+    let chosen;
+    let (font_name, style) = match style.resource.as_deref().filter(|_| !upright) {
+        Some(resource) => {
+            turned_resource(doc, &fonts_res, resource, &flat)?;
+            chosen = BlockStyle { family: None, bold: None, ..style.clone() };
+            (resource.to_owned(), &chosen)
+        }
+        None => (font_name, style),
+    };
     let source = source_font(doc, &fonts_res, &font_name, first, &flat, style);
     let reuse = source.reuse;
     // Preserve every drawable source glyph; cache missing-glyph lookups as well.

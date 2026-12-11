@@ -11034,6 +11034,59 @@ fn a_new_character_comes_from_the_source_fonts_own_embedded_program() {
     }
 }
 
+/// A scanner's page stored sideways under `/Rotate 270`: its lines run up the page in user space.
+fn sideways_scan_page() -> Document {
+    let mut doc = text_page("BT /F1 12 Tf 0 1 -1 0 100 72 Tm (Springfield, March 14, 2025.) Tj ET");
+    let p = pdfcraft_model::pages(&doc)[0].obj;
+    doc.update_dict(p, |d| d.set(b"Rotate".to_vec(), Object::Int(270))).unwrap();
+    doc
+}
+
+/// #9664: a document font chosen for a turned paragraph draws it, and it stays turned where it was.
+#[test]
+fn a_turned_paragraph_takes_a_document_font_the_page_lists() {
+    let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+    let mut doc = sideways_scan_page();
+    let before = text::text_lines(&doc, 0).unwrap()[0].clone();
+    assert!(!before.upright(), "the line runs up the page");
+    let resource = text::register_text_font(&mut doc, 0, inter).unwrap();
+    let typed = "Springfield, December 11, 2026.";
+    text::rewrite_block(&mut doc, 0, 0, Some(typed), &text::BlockStyle { resource: Some(resource.clone()), ..Default::default() }).unwrap();
+    let doc = reopen(&doc);
+    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].editor_text, typed);
+    let ops = pdfcraft_content::parse(&page_content_bytes(&doc, 0)).ops;
+    // The font in force at each operator that shows text.
+    let mut font: &[u8] = b"";
+    let mut drawn = Vec::new();
+    for op in &ops {
+        if op.is("Tf") {
+            font = op.operands[0].as_name().unwrap();
+        } else if ["Tj", "TJ", "'", "\""].iter().any(|show| op.is(show)) {
+            drawn.push(font);
+        }
+    }
+    assert!(!drawn.is_empty() && drawn.iter().all(|f| *f == resource.as_bytes()), "the chosen font draws the whole paragraph: {ops:?}");
+    let after = text::text_lines(&doc, 0).unwrap()[0].clone();
+    assert!(!after.upright(), "the paragraph is still turned");
+    // It starts where it did, on the same baseline (x = 100); the new face has its own ascent and descent.
+    assert!((after.rect[1] - before.rect[1]).abs() < 0.01, "{:?} → {:?}", before.rect, after.rect);
+    assert!(after.rect[0] < 100.0 && 100.0 < after.rect[2], "{:?}", after.rect);
+}
+
+/// #9664: a font that can't show the paragraph is refused by name, and nothing is written.
+#[test]
+fn a_turned_paragraph_refuses_a_document_font_that_cannot_show_it() {
+    let mut doc = sideways_scan_page();
+    let before = page_content_bytes(&doc, 0);
+    let style = text::BlockStyle { resource: Some("F2".into()), ..Default::default() };
+    let error = text::rewrite_block(&mut doc, 0, 0, Some("Springfield"), &style).unwrap_err().to_string();
+    assert!(error.contains("F2"), "{error}");
+    assert_eq!(page_content_bytes(&doc, 0), before);
+    let style = text::BlockStyle { resource: Some("F9".into()), ..Default::default() };
+    let error = text::rewrite_block(&mut doc, 0, 0, Some("Springfield"), &style).unwrap_err().to_string();
+    assert!(error.contains("F9"), "{error}");
+}
+
 #[test]
 fn a_shaped_run_is_one_text_object_with_each_glyph_where_shaping_put_it() {
     let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
