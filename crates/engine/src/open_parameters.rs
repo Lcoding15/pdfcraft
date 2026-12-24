@@ -3,7 +3,9 @@
 //! parameters follow Adobe's public "Parameters for Opening PDF Files": `name=value` pairs after a
 //! `#`, separated by `&` or `#`. PdfCraft reads `page` (1-based) and `nameddest`, and, as browsers'
 //! PDF viewers do, a fragment without `=` as a destination name. Other parameters (`zoom`, `view`,
-//! `pagemode`, `search`, …) are ignored, and the file still opens.
+//! `pagemode`, `search`, …) are ignored, and the file still opens. A name that holds `#`, `&` or `%`
+//! is written with those percent-encoded (`%23`, `%26`, `%25`), as in a URL, and read back decoded
+//! (#11063).
 
 use pdfcraft_render::{DestView, RemoteDestination};
 
@@ -29,7 +31,7 @@ pub fn split(path: &str, is_file: impl Fn(&str) -> bool) -> Option<(String, Remo
 /// parameter is applied in turn. A page before the first, or one that isn't a number, is ignored.
 fn destination(fragment: &str) -> RemoteDestination {
     if !fragment.contains('=') {
-        return if fragment.is_empty() { RemoteDestination::Default } else { RemoteDestination::Named(fragment.to_string()) };
+        return if fragment.is_empty() { RemoteDestination::Default } else { RemoteDestination::Named(percent_decoded(fragment)) };
     }
     let mut destination = RemoteDestination::Default;
     for (key, value) in fragment.split(['&', '#']).filter_map(|p| p.split_once('=')) {
@@ -38,10 +40,35 @@ fn destination(fragment: &str) -> RemoteDestination {
                 destination = RemoteDestination::Page { page, view: DestView::Top };
             }
         } else if key.eq_ignore_ascii_case("nameddest") && !value.is_empty() {
-            destination = RemoteDestination::Named(value.to_string());
+            destination = RemoteDestination::Named(percent_decoded(value));
         }
     }
     destination
+}
+
+/// `text` with its `%XX` escapes decoded, as a URL fragment is read. Text whose escapes don't decode to UTF-8,
+/// or that has a `%` not followed by two hex digits, is a name as written.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+            let Some(byte) = hex else {
+                return text.to_string();
+            };
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 #[cfg(test)]
@@ -84,6 +111,20 @@ mod tests {
             assert_eq!(split(odd, &pdf), Some(("/docs/a.pdf".into(), RemoteDestination::Default)), "{odd}");
         }
         assert_eq!(split("/docs/a.pdf#page=99999999999999999999999", &pdf), Some(("/docs/a.pdf".into(), RemoteDestination::Default)));
+    }
+
+    /// #11063: a name holding `#`, `&` or `%` is written percent-encoded, as in a URL, and opens the destination of
+    /// that name; text that isn't a valid escape is the name as written.
+    #[test]
+    fn a_percent_encoded_name_is_read_decoded() {
+        let pdf = files(&["/docs/a.pdf"]);
+        assert_eq!(split("/docs/a.pdf#nameddest=Q%26A%20%231", &pdf), Some(("/docs/a.pdf".into(), named("Q&A #1"))));
+        assert_eq!(split("/docs/a.pdf#nameddest=100%25&page=2", &pdf), Some(("/docs/a.pdf".into(), page(1))));
+        assert_eq!(split("/docs/a.pdf#nameddest=100%25", &pdf), Some(("/docs/a.pdf".into(), named("100%"))));
+        assert_eq!(split("/docs/a.pdf#th%C3%A9", &pdf), Some(("/docs/a.pdf".into(), named("thé"))));
+        for (written, name) in [("100%", "100%"), ("50%off", "50%off"), ("%zz", "%zz"), ("%FF", "%FF")] {
+            assert_eq!(split(&format!("/docs/a.pdf#nameddest={written}"), &pdf), Some(("/docs/a.pdf".into(), named(name))), "{written}");
+        }
     }
 
     #[test]
