@@ -689,6 +689,18 @@ mod open_dest_tests {
         all.destinations.into_iter().map(|d| (d.name, d.target)).collect()
     }
 
+    /// #11063: a key of the PDF 1.1 catalog /Dests named `PieceInfo` is a destination's name, not an application's
+    /// private data: it is listed and found, whether /Dests is inline in the catalog or an object of its own.
+    #[test]
+    fn a_catalog_dests_key_named_piece_info_is_a_destination() {
+        let piece = || ("PieceInfo".to_string(), Some((1, DestView::Fit)));
+        assert_eq!(listed("/Dests << /PieceInfo [4 0 R /Fit] /old [5 0 R /Fit] >>", &[]), [piece(), ("old".into(), Some((2, DestView::Fit)))]);
+        let own = ["<< /PieceInfo [4 0 R /Fit] >>".to_string()];
+        assert_eq!(listed("/Dests 6 0 R", &own), [piece()]);
+        assert_eq!(named("/Dests 6 0 R", &own, "PieceInfo"), Some((1, DestView::Fit)));
+        assert_eq!(named("/Dests << /PieceInfo [4 0 R /Fit] >>", &[], "PieceInfo"), Some((1, DestView::Fit)));
+    }
+
     /// #9155: every named destination, from the name tree and the PDF 1.1 catalog /Dests, sorted by name, each with
     /// its page and view, and the ones that lead nowhere listed with no target.
     #[test]

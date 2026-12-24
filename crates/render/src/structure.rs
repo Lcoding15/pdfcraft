@@ -139,6 +139,10 @@ pub(crate) struct LazyStructure {
     // input object number (which can be sparse or hostile). Only queried objects fill slots.
     objects: Vec<Slot>,
     failed: AtomicBool,
+    /// The catalog's object number, and that of its PDF 1.1 `/Dests` dictionary when that is an object of its own:
+    /// there `/PieceInfo` is a destination's name, not private data, and is kept ([`convert_dict_keeping`]).
+    root: Option<u32>,
+    dests: Option<u32>,
 }
 
 impl LazyStructure {
@@ -151,7 +155,10 @@ impl LazyStructure {
         }
         let trailer = convert_dict(source.trailer(), 0).map_err(|e| e.to_string())?;
         let objects = source.object_numbers().into_iter().map(|n| (n, OnceLock::new())).collect();
-        Ok(Self { source, trailer, objects, failed: AtomicBool::new(false) })
+        let root = source.root().map(|r| r.num);
+        let catalog = root.and_then(|n| source.try_get(n).ok());
+        let dests = catalog.as_deref().and_then(CosObject::as_dict).and_then(|c| c.get(b"Dests")).and_then(CosObject::as_ref).map(|r| r.num);
+        Ok(Self { source, trailer, objects, failed: AtomicBool::new(false), root, dests })
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -176,7 +183,8 @@ impl Structure for LazyStructure {
         }
         slot.1
             .get_or_init(|| {
-                let result = self.source.try_get(id.0).ok().and_then(|o| convert(&o, 0).ok()).map(Box::new);
+                let keep = Keep { private_data: Some(id.0) == self.dests, inline_dests: Some(id.0) == self.root };
+                let result = self.source.try_get(id.0).ok().and_then(|o| convert_top(&o, keep).ok()).map(Box::new);
                 if result.is_none() {
                     self.failed.store(true, Ordering::Relaxed);
                 }
@@ -195,14 +203,45 @@ const CONVERT_DEPTH: usize = 128;
 /// Convert a cos dictionary to lopdf's, without `/PieceInfo`. `depth` is the nesting level of
 /// the dictionary itself; its values sit one level deeper.
 fn convert_dict(dict: &pdfcraft_cos::Dict, depth: usize) -> Result<Dictionary> {
+    convert_dict_keeping(dict, depth, Keep::default())
+}
+
+/// Where a `/PieceInfo` key is not private data: the keys of the PDF 1.1 catalog `/Dests` dictionary are
+/// destination names, and a destination may be named `PieceInfo` (CodeRabbit on #9355, #11063).
+#[derive(Clone, Copy, Default)]
+struct Keep {
+    /// This dictionary is the catalog's `/Dests`: every key stays.
+    private_data: bool,
+    /// This dictionary is the catalog: an inline `/Dests` dictionary keeps every key.
+    inline_dests: bool,
+}
+
+/// [`convert_dict`], keeping the `/PieceInfo` keys that [`Keep`] says are names.
+fn convert_dict_keeping(dict: &pdfcraft_cos::Dict, depth: usize, keep: Keep) -> Result<Dictionary> {
     if depth > CONVERT_DEPTH {
         return Err(Error::RecursionLimit);
     }
     dict.iter()
-        .filter(|(key, _)| key.as_slice() != PRIVATE_DATA)
-        .map(|(key, value)| Ok((key.clone(), convert(value, depth + 1)?)))
+        .filter(|(key, _)| keep.private_data || key.as_slice() != PRIVATE_DATA)
+        .map(|(key, value)| {
+            let value = match value {
+                CosObject::Dict(dests) if keep.inline_dests && key.as_slice() == b"Dests" => {
+                    Object::Dictionary(convert_dict_keeping(dests, depth + 1, Keep { private_data: true, inline_dests: false })?)
+                }
+                _ => convert(value, depth + 1)?,
+            };
+            Ok((key.clone(), value))
+        })
         .collect::<Result<Vec<_>>>()
         .map(|items| items.into_iter().collect())
+}
+
+/// Convert an indirect object, its own dictionary converted as [`Keep`] says.
+fn convert_top(object: &CosObject, keep: Keep) -> Result<Object> {
+    match object {
+        CosObject::Dict(value) => Ok(Object::Dictionary(convert_dict_keeping(value, 0, keep)?)),
+        _ => convert(object, 0),
+    }
 }
 
 /// `/PieceInfo`: an application's private data about a page, form or document (ISO 32000-1
