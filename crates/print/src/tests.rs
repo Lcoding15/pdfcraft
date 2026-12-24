@@ -1306,8 +1306,9 @@ mod cups_options {
         let socket = dir.join("cups.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let request = serve_once(move || listener.accept().unwrap().0, Some(http_answer(SERVED_PPD)));
-        let ppd = spool::ppd_from_cups(&[spool::CupsServer::Socket(socket)], "Office%1", LIMIT).unwrap();
+        let (ppd, local) = spool::ppd_from_cups(&[spool::CupsServer::Socket(socket)], "Office%1", LIMIT).unwrap();
         assert_eq!(ppd, SERVED_PPD.as_bytes());
+        assert!(local, "the local socket is this computer");
         let request = request.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         assert!(request.starts_with("GET /printers/Office%251.ppd HTTP/1.0\r\nHost: localhost\r\n"), "{request:?}");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1406,6 +1407,49 @@ mod cups_options {
         let later = std::time::Instant::now() + std::time::Duration::from_secs(10);
         assert_eq!(spool::by_deadline_among(&RUNNING, 2, later, || Ok(7)).unwrap(), 7);
         release.send(()).unwrap();
+    }
+
+    /// #11062: without `CUPS_SERVER`, the server named in `client.conf` is asked, as `lpoptions` asks it: the
+    /// user's file first, then the system's; comments and an empty directive are skipped.
+    #[test]
+    fn client_conf_names_the_server_when_cups_server_is_not_set() {
+        use spool::CupsServer;
+        let first = |env: Option<&str>, confs: &[Option<&str>]| -> String {
+            let confs: Vec<Option<String>> = confs.iter().map(|c| c.map(str::to_string)).collect();
+            match spool::cups_servers_configured(env.map(std::ffi::OsStr::new), &confs).remove(0) {
+                CupsServer::Socket(p) => p.display().to_string(),
+                CupsServer::Tcp(a) => a,
+            }
+        };
+        let system = Some("# office\nEncryption IfRequested\nServerName printhost:8631\n");
+        assert_eq!(first(None, &[None, system]), "printhost:8631");
+        assert_eq!(first(None, &[Some("servername /run/user/cups.sock"), system]), "/run/user/cups.sock", "the user's file first");
+        assert_eq!(first(None, &[Some("#ServerName elsewhere\nServerName\n"), system]), "printhost:8631");
+        assert_eq!(first(Some("envhost"), &[None, system]), "envhost:631", "CUPS_SERVER comes first");
+        assert_eq!(first(Some(" "), &[None, system]), "printhost:8631");
+    }
+
+    /// #11062: a PPD from another computer came over plain HTTP, so it only names what `lpoptions -l` lists: an
+    /// option or choice the listing doesn't have is left out, and the listing's default stands for a missing one.
+    /// The local socket and loopback hosts are this computer.
+    #[test]
+    fn a_ppd_from_another_computer_only_names_what_lpoptions_lists() {
+        use spool::CupsServer;
+        assert!(CupsServer::Socket("/run/cups/cups.sock".into()).is_local());
+        for local in ["localhost:631", "127.0.0.1:631", "[::1]:631", "LOCALHOST:8631"] {
+            assert!(CupsServer::Tcp(local.into()).is_local(), "{local}");
+        }
+        for remote in ["printhost:631", "192.168.1.20:631", "[fe80::1]:631"] {
+            assert!(!CupsServer::Tcp(remote.into()).is_local(), "{remote}");
+        }
+        let ppd = format!("{SERVED_PPD}*OpenUI *Staple/Staple: PickOne\n*DefaultStaple: On\n*Staple On/On: \"\"\n*CloseUI: *Staple\n");
+        let mut options = craft_print::parse_ppd(&ppd);
+        assert_eq!(options.len(), 2);
+        let listed = spool::parse_lpoptions_list("outputbin/Destination: *FinEUPHIMPOS\n");
+        spool::keep_listed(&mut options, &listed);
+        assert_eq!(options.len(), 1, "Staple isn't listed");
+        assert_eq!(options[0].choices, [("FinEUPHIMPOS".into(), "Finisher SR970 Upper Tray".into())], "the PPD's label stays");
+        assert_eq!(options[0].default, "FinEUPHIMPOS", "the listing's default replaces the dropped one");
     }
 
     #[test]

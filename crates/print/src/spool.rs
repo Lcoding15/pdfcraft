@@ -138,7 +138,10 @@ pub fn printer_options(printer: &str) -> Vec<PrinterOption> {
 pub fn printer_options_in(printer: &str, lang: &str) -> Vec<PrinterOption> {
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     {
-        let servers = cups_servers(std::env::var_os("CUPS_SERVER").as_deref());
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).ok();
+        let user = std::env::var_os("HOME").and_then(|home| read(&std::path::Path::new(&home).join(".cups/client.conf")));
+        let system = read(std::path::Path::new("/etc/cups/client.conf"));
+        let servers = cups_servers_configured(std::env::var_os("CUPS_SERVER").as_deref(), &[user, system]);
         printer_options_from_within(
             printer,
             std::path::Path::new("/etc/cups/ppd"),
@@ -291,6 +294,45 @@ pub(crate) fn cups_servers(cups_server: Option<&std::ffi::OsStr>) -> Vec<CupsSer
         .collect()
 }
 
+/// [`cups_servers`] as the CUPS library picks its server, so the PPD comes from the server `lpoptions` asks
+/// (#11062): `CUPS_SERVER` when set, else the `ServerName` of the first `client.conf` in `client_confs` that has
+/// one (the user's `~/.cups/client.conf`, then `/etc/cups/client.conf`), else the local default.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub(crate) fn cups_servers_configured(cups_server: Option<&std::ffi::OsStr>, client_confs: &[Option<String>]) -> Vec<CupsServer> {
+    if cups_server.is_some_and(|s| !s.as_encoded_bytes().trim_ascii().is_empty()) {
+        return cups_servers(cups_server);
+    }
+    let named = client_confs.iter().flatten().find_map(|conf| server_name(conf));
+    cups_servers(named.as_deref().map(std::ffi::OsStr::new).or(cups_server))
+}
+
+/// The `ServerName` directive of a `client.conf` (its first; the directive's name in any letter case, as cupsd
+/// reads it), without comments.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn server_name(conf: &str) -> Option<String> {
+    conf.lines().map(str::trim).filter(|line| !line.starts_with('#')).find_map(|line| {
+        let (directive, value) = line.split_once(char::is_whitespace)?;
+        let value = value.trim();
+        (directive.eq_ignore_ascii_case("ServerName") && !value.is_empty()).then(|| value.to_string())
+    })
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+impl CupsServer {
+    /// Whether this server is on this computer: its local socket, or a loopback host. A PPD from any other host
+    /// came over plain HTTP, which anyone on the way can change (#11062).
+    pub(crate) fn is_local(&self) -> bool {
+        match self {
+            CupsServer::Socket(_) => true,
+            CupsServer::Tcp(address) => {
+                let host = address.rsplit_once(':').map_or(address.as_str(), |(host, _)| host);
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            }
+        }
+    }
+}
+
 /// The largest PPD kept, as for one read from the PPD directory, plus room for the HTTP header.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 const PPD_RESPONSE_CAP: usize = PPD_MAX + (64 << 10);
@@ -301,11 +343,12 @@ const PPD_MAX: usize = 16 << 20;
 
 /// The queue's PPD as cupsd serves it at `/printers/<queue>.ppd`, which is how `lpoptions` and
 /// the CUPS web interface read it when the file under `/etc/cups/ppd` is not readable by the user
-/// (#9126). The first server that answers with a PPD wins; all of them together get `limit`.
+/// (#9126). The first server that answers with a PPD wins; all of them together get `limit`. With the PPD
+/// comes whether that server is on this computer ([`CupsServer::is_local`], #11062).
 #[cfg(all(unix, not(target_arch = "wasm32")))]
-pub(crate) fn ppd_from_cups(servers: &[CupsServer], queue: &str, limit: std::time::Duration) -> Option<Vec<u8>> {
+pub(crate) fn ppd_from_cups(servers: &[CupsServer], queue: &str, limit: std::time::Duration) -> Option<(Vec<u8>, bool)> {
     let deadline = std::time::Instant::now() + limit;
-    servers.iter().find_map(|server| ppd_from_server(server, queue, deadline).ok().flatten())
+    servers.iter().find_map(|server| ppd_from_server(server, queue, deadline).ok().flatten().map(|ppd| (ppd, server.is_local())))
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -552,10 +595,19 @@ pub(crate) fn printer_options_from_within(
     lang: &str,
 ) -> Vec<PrinterOption> {
     let Some(queue) = queue_of(printer) else { return Vec::new() };
-    let ppd = read_ppd(ppd_dir, queue).or_else(|| ppd_from_cups(servers, queue, limit));
+    let (ppd, local) = match read_ppd(ppd_dir, queue) {
+        Some(ppd) => (Some(ppd), true),
+        None => ppd_from_cups(servers, queue, limit).map_or((None, true), |(ppd, local)| (Some(ppd), local)),
+    };
     let mut options = ppd.as_deref().map(|b| parse_ppd(&ppd_text(b))).unwrap_or_default();
     let lpoptions_out = output_within(lpoptions.args(["-p", printer, "-l"]), limit).ok();
     let current = lpoptions_out.as_deref().map(|out| parse_lpoptions(&String::from_utf8_lossy(out))).unwrap_or_default();
+    if !local {
+        // A PPD from another computer came over plain HTTP (#11062): it may name the options and choices
+        // `lpoptions -l` lists, but not add any.
+        let listed = lpoptions_out.as_deref().map(|out| parse_lpoptions_list(&String::from_utf8_lossy(out))).unwrap_or_default();
+        keep_listed(&mut options, &listed);
+    }
     if options.is_empty() {
         // The PPD is missing or unreadable (#4699). The same `lpoptions -l` listing carries every
         // option with its choices and default; build a fallback list from it.
@@ -573,6 +625,21 @@ pub(crate) fn printer_options_from_within(
     // for, so the printer isn't held on an empty default tray (#3752, storytold/craft-libs#232).
     apply_queue_defaults(&mut options, &current);
     options
+}
+
+/// Keep of `options` only what `listed` has: its options and, in each, its choices (keywords matched in any letter
+/// case, as CUPS matches them), with `listed`'s default where the PPD's is gone. `options` keeps its own labels and
+/// groups.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub(crate) fn keep_listed(options: &mut Vec<PrinterOption>, listed: &[PrinterOption]) {
+    options.retain_mut(|option| {
+        let Some(list) = listed.iter().find(|l| l.key.eq_ignore_ascii_case(&option.key)) else { return false };
+        option.choices.retain(|(key, _)| list.choices.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)));
+        if !option.choices.iter().any(|(key, _)| key.eq_ignore_ascii_case(&option.default)) {
+            option.default.clone_from(&list.default);
+        }
+        !option.choices.is_empty()
+    });
 }
 
 /// Caps that match [`craft_print::parse_ppd`]: a malformed spooler answer is not allowed to
@@ -633,7 +700,7 @@ fn is_lpoptions_custom_template(choice: &str) -> bool {
 /// text such as `Supporto: Tipo` carries colons while a choice keyword cannot. Splitting at the
 /// first colon would turn the rest of the label into invented choices.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
-fn parse_lpoptions_list(out: &str) -> Vec<PrinterOption> {
+pub(crate) fn parse_lpoptions_list(out: &str) -> Vec<PrinterOption> {
     let mut options = Vec::new();
     for line in out.lines() {
         let line = line.trim_end_matches('\r');
